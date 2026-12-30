@@ -1,148 +1,174 @@
-from django.shortcuts import render
-from django.contrib.auth import authenticate, login
-from django.views.generic import TemplateView
-from rest_framework import generics, permissions, authentication, status, viewsets
-from rest_framework.views import APIView
-from rest_framework.response import Response
-from rest_framework.authtoken.models import Token
-from rest_framework_simplejwt.tokens import RefreshToken
-from rest_framework_simplejwt.token_blacklist.models import OutstandingToken, BlacklistedToken
-from rest_framework.authtoken.views import ObtainAuthToken
-from rest_framework.permissions import IsAuthenticated
-from rest_framework.renderers import JSONRenderer, TemplateHTMLRenderer
-from rest_framework_simplejwt.authentication import JWTAuthentication
-from dj_rest_auth.registration.views import RegisterView
-from dj_rest_auth.views import LoginView
-from allauth.account.utils import send_email_confirmation
-from .models import Profile, ContactUs
-from .serializers import (
-    CustomUserSerializer, UserDetailsSerializer, ContactUsSerializer, UserProfileSerializer
-)
-from .permissions import IsAdminOrReadonly, IsOwnerOrReadonly
 from django.contrib.auth import get_user_model
+from rest_framework import generics, permissions, status
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.tokens import RefreshToken
+
+from .models import AuditLog, ContactUs, Profile, record_audit
+from .permissions import IsAdminRole, IsOwnerOrAdmin
+from .serializers import (
+    AuditLogSerializer,
+    ContactUsSerializer,
+    CustomUserSerializer,
+    LoginSerializer,
+    UserDetailsSerializer,
+    UserSerializer,
+)
 
 User = get_user_model()
 
 
-class UserCreateAPIView(RegisterView):
+class UserCreateAPIView(generics.CreateAPIView):
     serializer_class = CustomUserSerializer
     permission_classes = [permissions.AllowAny]
 
-    def perform_create(self, serializer):
-        user = serializer.save()
-        return user
-
     def create(self, request, *args, **kwargs):
-        # print("Request Data: ", request.data)
         serializer = self.get_serializer(data=request.data)
-        # print(type(serializer))
-        if not serializer.is_valid():
-            print(serializer.errors)
-
         serializer.is_valid(raise_exception=True)
-        # user = self.perform_create(serializer)
-        # send_email_confirmation(request, user)  # when email_verification is required
-        self.perform_create(serializer)
+        user = serializer.save()
+        record_audit(
+            actor=user,
+            action="auth.register",
+            resource_type="user",
+            resource_id=str(user.id),
+            request=request,
+        )
+        return Response(
+            {"detail": "User registered successfully", "user": UserSerializer(user).data},
+            status=status.HTTP_201_CREATED,
+        )
 
-        headers = self.get_success_headers(serializer.validated_data)
 
-        return Response({"detail": "User registered successfully"}, status=status.HTTP_201_CREATED, headers=headers)
+class UserLoginView(APIView):
+    permission_classes = [permissions.AllowAny]
 
-
-class UserLoginView(LoginView):
-    def get_response(self):
-        user = self.user
-        response_data = {
-            'user': {
-                'username': user.username,
-                'email': user.email,
-                'role': user.role,
+    def post(self, request):
+        serializer = LoginSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = serializer.validated_data["user"]
+        refresh = RefreshToken.for_user(user)
+        record_audit(
+            actor=user,
+            action="auth.login",
+            resource_type="user",
+            resource_id=str(user.id),
+            request=request,
+        )
+        return Response(
+            {
+                "user": UserSerializer(user).data,
+                "access_token": str(refresh.access_token),
+                "refresh_token": str(refresh),
             },
-            'access_token': str(self.access_token),
-            'refresh_token': str(self.refresh_token),
-        }
-        return Response(response_data, status=status.HTTP_201_CREATED)
+            status=status.HTTP_200_OK,
+        )
 
-class UserProfileAPIView(generics.RetrieveAPIView):
-    queryset = Profile.objects.all()
-    serializer_class = UserProfileSerializer
-    authentication_classes = [JWTAuthentication]
-    permission_classes = [IsOwnerOrReadonly]
 
-    def get_object(self):
-        user = self.request.user
-        profile = Profile.objects.get(user=user)
-        return profile
+class UserLogoutView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        refresh_token = request.data.get("refresh") or request.data.get("refresh_token")
+        if refresh_token:
+            try:
+                token = RefreshToken(refresh_token)
+                token.blacklist()
+            except TokenError:
+                pass
+        record_audit(
+            actor=request.user,
+            action="auth.logout",
+            resource_type="user",
+            resource_id=str(request.user.id),
+            request=request,
+        )
+        return Response({"detail": "Logged out successfully."}, status=status.HTTP_200_OK)
+
+
+class MeAPIView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        profile, _ = Profile.objects.get_or_create(user=request.user)
+        return Response(UserDetailsSerializer(profile, context={"request": request}).data)
+
 
 class ProfileDetailAPIView(generics.RetrieveUpdateDestroyAPIView):
-    queryset = Profile.objects.all()  # for data with filteration
     serializer_class = UserDetailsSerializer
-    authentication_classes = [JWTAuthentication]
-    permission_classes = [IsOwnerOrReadonly]
+    permission_classes = [IsOwnerOrAdmin]
 
     def get_object(self):
-        user = self.request.user
-        profile, created = Profile.objects.get_or_create(user=user)
+        profile, _ = Profile.objects.get_or_create(user=self.request.user)
+        self.check_object_permissions(self.request, profile)
         return profile
-
-    def get_queryset(self):
-        return Profile.objects.filter(is_deleted=False)
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
         user = instance.user
         instance.soft_delete()
         user.soft_delete()
+        record_audit(
+            actor=user,
+            action="account.soft_delete",
+            resource_type="user",
+            resource_id=str(user.id),
+            request=request,
+        )
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class ProfileRestoreAPIView(generics.GenericAPIView):
-    queryset = Profile.all_objects.all()  # all_objects used for data without filteration
     serializer_class = UserDetailsSerializer
-    authentication_classes = [JWTAuthentication]
-    permission_classes = [IsOwnerOrReadonly]
+    permission_classes = [IsOwnerOrAdmin]
 
-    def get_object(self):
+    def post(self, request, pk):
         try:
-            profile = Profile.all_objects.get(pk=self.kwargs['pk'])
-            return profile
+            profile = Profile.all_objects.select_related("user").get(pk=pk)
         except Profile.DoesNotExist:
-            return None
-
-    def post(self, request, *args, **kwargs):
-        instance = self.get_object()
-
-        if instance is None:
             return Response({"detail": "Profile not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        user = instance.user
-        if instance.is_deleted:
-            instance.restore()
-            user.restore()
-            serializer = self.get_serializer(instance)
-            return Response(serializer.data)
-        else:
-            return Response({"detail": "Profile is not deleted."}, status=status.HTTP_400_BAD_REQUEST)
+        self.check_object_permissions(request, profile)
+
+        if not profile.is_deleted:
+            return Response(
+                {"detail": "Profile is not deleted."}, status=status.HTTP_400_BAD_REQUEST
+            )
+
+        profile.restore()
+        profile.user.restore()
+        record_audit(
+            actor=request.user,
+            action="account.restore",
+            resource_type="profile",
+            resource_id=str(profile.id),
+            request=request,
+        )
+        return Response(self.get_serializer(profile).data)
 
 
-# contact-us
 class ContactusAPIView(generics.ListCreateAPIView):
     queryset = ContactUs.objects.all()
     serializer_class = ContactUsSerializer
-    authentication_classes = [JWTAuthentication]
-    permission_classes = [permissions.AllowAny]
 
-# class LogoutView(APIView):
-#     authentication_classes = [JWTAuthentication]
-#     permission_classes = (IsAuthenticated,)
-#
-#     def post(self, request, *args, **kwargs):
-#         # if self.request.data.get('all'):
-#         #     token: OutstandingToken
-#         #     for token in OutstandingToken.objects.filter(user=request.user):
-#         #         _, _ = BlacklistedToken.objects.get_or_create(token=token)
-#         #     return Response(status=status.HTTP_200_OK)  #need-to-review
-#         refresh_token = self.request.data.get('refresh')
-#         token = RefreshToken(token=refresh_token)
-#         token.blacklist()
-#         return Response(status=status.HTTP_205_RESET_CONTENT)
+    def get_permissions(self):
+        if self.request.method == "POST":
+            return [permissions.AllowAny()]
+        return [IsAdminRole()]
+
+
+class AuditLogListView(generics.ListAPIView):
+    serializer_class = AuditLogSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        user = self.request.user
+        if user.is_staff or user.is_superuser or user.role == "admin":
+            return AuditLog.objects.select_related("actor").all()
+        return AuditLog.objects.select_related("actor").filter(actor=user)
+
+
+class AdminUserListView(generics.ListAPIView):
+    serializer_class = UserSerializer
+    permission_classes = [IsAdminRole]
+    queryset = User.objects.all().order_by("-created_at")

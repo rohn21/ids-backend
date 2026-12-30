@@ -1,26 +1,29 @@
-from django.urls import path, include
-from .views import (UserCreateAPIView, UserLoginView,
-                    ProfileDetailAPIView, ProfileRestoreAPIView,
-                    ContactusAPIView, UserProfileAPIView)
-from dj_rest_auth.views import LoginView, LogoutView
-from dj_rest_auth.registration.views import (RegisterView,
-                                             ConfirmEmailView, ResendEmailVerificationView, VerifyEmailView
-                                             )
-from dj_rest_auth.views import PasswordResetView, PasswordResetConfirmView
+from django.urls import path
+from rest_framework_simplejwt.views import TokenRefreshView
 
-app_name = 'accounts'
+from .views import (
+    AdminUserListView,
+    AuditLogListView,
+    ContactusAPIView,
+    MeAPIView,
+    ProfileDetailAPIView,
+    ProfileRestoreAPIView,
+    UserCreateAPIView,
+    UserLoginView,
+    UserLogoutView,
+)
+
+app_name = "accounts"
 
 urlpatterns = [
-    path('login/', UserLoginView.as_view(), name='rest_login'),
-    path('logout/', LogoutView.as_view(), name='rest_logout'),
-    path('register/', UserCreateAPIView.as_view(), name='rest_register'),
-    path('user/profile/', ProfileDetailAPIView.as_view(), name='user_profile'),
-    path('profile/', UserProfileAPIView.as_view(), name='profile'),
-    path('user/<int:pk>/profile/restore/', ProfileRestoreAPIView.as_view(), name='user_profile_restore'),
-    path('user/password/reset/', PasswordResetView.as_view(), name='rest_password_reset'),
-    path('user/password/reset/confirm/<uidb64>/<token>/', PasswordResetConfirmView.as_view(),
-         name='password_reset_confirm'),
-
-    # contact-us
-    path('contact-us/', ContactusAPIView.as_view(), name='contact_us'),
+    path("register/", UserCreateAPIView.as_view(), name="rest_register"),
+    path("login/", UserLoginView.as_view(), name="rest_login"),
+    path("logout/", UserLogoutView.as_view(), name="rest_logout"),
+    path("token/refresh/", TokenRefreshView.as_view(), name="token_refresh"),
+    path("me/", MeAPIView.as_view(), name="me"),
+    path("user/profile/", ProfileDetailAPIView.as_view(), name="user_profile"),
+    path("user/<int:pk>/profile/restore/", ProfileRestoreAPIView.as_view(), name="user_profile_restore"),
+    path("contact-us/", ContactusAPIView.as_view(), name="contact_us"),
+    path("audit-logs/", AuditLogListView.as_view(), name="audit_logs"),
+    path("users/", AdminUserListView.as_view(), name="admin_users"),
 ]
